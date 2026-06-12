@@ -127,33 +127,11 @@ function shuffle(a) {
   return a;
 }
 
-// Scripted first-ever day for demos: (bust, boom) pairs, hand-tuned so the
-// likeliest first buys (A, K — top of the grid) boom early, both ranks show
-// boom AND bust sides, every rank moves by mid-day, and a Queen doublet lands
-// at R15 once the concept is absorbed. Counts per rank validated in selfTest.
-const DEMO_SHOE = [
-  12, 6,   10, 0,   7, 1,    6, 11,   0, 9,
-  2, 12,   3, 4,    5, 2,    1, 8,    9, 3,
-  10, 7,   8, 5,    11, 10,  12, 0,   2, 2,
-  6, 1,    4, 3,    5, 11,   7, 9,    12, 8,
-];
-
-function newDay(day, bankrolls, demo = false) {
-  let shoe;
-  if (demo) {
-    const left = Array(13).fill(4);
-    DEMO_SHOE.forEach(r => left[r]--);
-    const tail = [];
-    left.forEach((c, r) => { for (let i = 0; i < c; i++) tail.push(r); });
-    shoe = [...DEMO_SHOE, ...shuffle(tail)]; // tail sits behind the closing bell
-  } else {
-    shoe = shuffle(Array.from({ length: 52 }, (_, i) => i % 13));
-  }
+function newDay(day, bankrolls) {
   return {
     day,
-    demo,
     round: 1,
-    shoe,
+    shoe: shuffle(Array.from({ length: 52 }, (_, i) => i % 13)),
     shoeIdx: 0,
     k: Array(13).fill(4),
     N: 52,
@@ -429,7 +407,7 @@ function App() {
     return v ? Number(v) : 1000;
   });
   const [dayNum, setDayNum] = useState(() => Number(localStorage.getItem('fs_day') || 1));
-  const [game, setGame] = useState(() => newDay(Number(localStorage.getItem('fs_day') || 1), { you: bankrollSeed }, !localStorage.getItem('fs_demoPlayed')));
+  const [game, setGame] = useState(() => newDay(Number(localStorage.getItem('fs_day') || 1), { you: bankrollSeed }));
   const [view, setView] = useState(null);          // playback snapshot override
   const [phase, setPhase] = useState('orders');    // orders | playback | close
   const [stepInfo, setStepInfo] = useState(null);  // current playback step
@@ -462,8 +440,8 @@ function App() {
     const newTells = [];
     BOTS.forEach(b => {
       const o = orders[b.id];
-      if (o.buy && Math.random() < (game.demo ? 0.7 : 0.45)) {
-        const truthful = Math.random() < (game.demo ? 1 : 0.75); // demo day: tells never lie
+      if (o.buy && Math.random() < 0.45) {
+        const truthful = Math.random() < 0.75;
         const rid = truthful ? o.buy.rank : Math.floor(Math.random() * 13);
         if (game.k[rid] > 0) newTells.push(`${b.emoji} ${b.name} is eyeing ${RANKS[rid].glyph} ${RANKS[rid].name}...`);
       } else if (o.sells.length && Math.random() < 0.35) {
@@ -491,7 +469,7 @@ function App() {
       act: (rid, a) => toggleAction(rid, a),
       lock: lockIn,
       freeze: () => setTimer(9999),
-      state: () => ({ phase, round: game.round, day: game.day, demo: game.demo, you: game.players.you, k: game.k, heat: game.heat, pending }),
+      state: () => ({ phase, round: game.round, day: game.day, you: game.players.you, k: game.k, heat: game.heat, pending }),
     };
   });
 
@@ -536,7 +514,6 @@ function App() {
     setFlashMap({});
     setGame(final);
     if (final.round > CFG.ROUNDS) {
-      if (final.demo) localStorage.setItem('fs_demoPlayed', '1');
       const { final: closed, salvages } = closeDay(final);
       setGame(closed);
       const yp = closed.players.you;
@@ -904,12 +881,6 @@ window.__engine = { resolveRound, closeDay, newDay, outcomeProbs, basePayout, bu
   const p = outcomeProbs(2, 4, 2);
   console.assert(Math.abs(p.W + p.D + p.L + p.X - 1) < 1e-9, 'probs sum');
   console.assert(basePayout(4, 52, 20) > 1.8 && basePayout(4, 52, 20) < 2.2, 'base payout sane');
-  // demo shoe must be a legal 40-card deal: <=4 of each rank, exactly 40 cards
-  const dc = Array(13).fill(0);
-  DEMO_SHOE.forEach(r => dc[r]++);
-  console.assert(DEMO_SHOE.length === 40 && dc.every(c => c <= 4), 'demo shoe legal');
-  // the R15 doublet needs Queens to still have 2 cards by then
-  console.assert(DEMO_SHOE.slice(0, 28).filter(r => r === 2).length === 2, 'queen doublet setup');
 })();
 
 ReactDOM.createRoot(document.getElementById('root')).render(<App />);
