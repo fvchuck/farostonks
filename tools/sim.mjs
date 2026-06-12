@@ -45,8 +45,6 @@ const CFG = {
   sellDemandMult(heat) {
     return Math.max(0.82, Math.min(1.20, 1 + heat * 0.035));
   },
-  BEAR_BONUS_RATE: 0.15, // of stake, if net pressure <= -2 on beared rank
-  BEAR_BONUS_CAP: 50,
   PAYOUT_CAP: 12,
 };
 

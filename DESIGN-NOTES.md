@@ -53,9 +53,13 @@ end-of-day sell-or-ride tension arc, plus a natural session length for mobile.
    scope — but the order-resolution engine is already simultaneous-submit.
 6. **One buy order per round** (+ per-held-rank hold/sell/bear, max one bear).
    Keeps heat units interpretable and the mobile UI simple.
-7. **Chinese market color convention: red = up, green = down** (红涨绿跌).
-   Boom card is red/gold, bust card is green. Matches the target audience's
-   stock-app intuition.
+7. **Bear is a pure faro copper** — it only inverts boom/bust on one held rank
+   for the round. The spec's second Bear effect (a market bonus paid on strong
+   sell pressure) was cut for simplicity: one action, one meaning. ~~Initially
+   shipped with the bonus~~ removed after review.
+8. **English-only UI, Western color semantics** (green = up, red = down).
+   The prototype targets western gatekeepers first; an earlier pass used
+   Chinese market conventions (red = up) and bilingual labels — reverted.
 
 ## Validated economics (tools/sim.mjs, 4000 days/strategy)
 
