@@ -60,6 +60,14 @@ end-of-day sell-or-ride tension arc, plus a natural session length for mobile.
 8. **English-only UI, Western color semantics** (green = up, red = down).
    The prototype targets western gatekeepers first; an earlier pass used
    Chinese market conventions (red = up) and bilingual labels — reverted.
+9. **Scripted demo day.** A player's first-ever trading day uses a hand-tuned
+   shoe (`DEMO_SHOE`): Aces boom R2 and Kings boom R3 (the likeliest first
+   buys, top of the grid), ranks show both boom and bust sides, every rank
+   moves by mid-day, and a Queen doublet lands at R15. Bot tells are 100%
+   truthful (and more frequent) on the demo day so room-reading visibly works.
+   After the first close (`fs_demoPlayed` in localStorage), every day is a fair
+   shuffle. Demo-day card odds are identical in structure — only the order is
+   predetermined — so no pricing or RTP math changes.
 
 ## Validated economics (tools/sim.mjs, 4000 days/strategy)
 
