@@ -493,9 +493,10 @@ function App() {
 
   const quoteFor = rid => buyPayout(g.k[rid], g.N, roundsLeft(g), g.heat[rid]);
 
+  const lockGuard = useRef(false);
   function lockIn() {
-    if (phase !== 'orders' || !botOrders) return;
-    setPhase('playback');
+    if (phase !== 'orders' || !botOrders || lockGuard.current) return;
+    lockGuard.current = true;
     setSheet(null);
     const myOrders = {
       buy: pending.buy,
@@ -504,12 +505,51 @@ function App() {
         ? Number(Object.keys(pending.actions).find(k2 => pending.actions[k2] === 'bear')) : null,
     };
     const all = { you: myOrders, ...botOrders };
-    const { steps, final } = resolveRound(game, all);
+    let resolved;
+    try {
+      resolved = resolveRound(game, all);
+    } catch (e) {
+      console.error('resolveRound failed', e);
+      window.__lockErr = String(e && e.stack || e);
+      lockGuard.current = false;
+      return; // stay in orders phase — never wedge the game
+    }
+    setPhase('playback');
     setPending({ buy: null, actions: {} });
-    playSteps(steps, final);
+    playSteps(resolved.steps, resolved.final);
+  }
+
+  function finishRound(final) {
+    lockGuard.current = false;
+    setView(null);
+    setStepInfo(null);
+    setFaroShow(null);
+    setFlashMap({});
+    setGame(final);
+    if (final.round > CFG.ROUNDS) {
+      const { final: closed, salvages } = closeDay(final);
+      setGame(closed);
+      const yp = closed.players.you;
+      setSummary({
+        pnl: yp.dayReturned - yp.dayWagered, wagered: yp.dayWagered, returned: yp.dayReturned,
+        salvages: salvages.filter(s2 => s2.pid === 'you'),
+      });
+      setPhase('close');
+      log('🔔 Closing bell 收盘!', GOLD);
+    } else {
+      setPhase('orders');
+    }
   }
 
   function playSteps(steps, final) {
+    // hidden page (user backgrounded the app): browsers throttle timers hard,
+    // and nobody sees the animation — commit the round instantly.
+    if (document.hidden) {
+      const res = steps.find(s2 => s2.kind === 'resolve');
+      if (res && !res.isDoublet) log(`涨 ${RANKS[res.boom].glyph} ACQUIRED · 跌 ${RANKS[res.bust].glyph} BANKRUPT`, GOLD);
+      finishRound(final);
+      return;
+    }
     const SPD = window.__fsFast ? 0.08 : 1; // test fast-forward
     let t = 200 * SPD;
     const D0 = { orders: 1700, buys: 1400, sells: 1400, bear: 1100, faro: 0, resolve: 2100, reprice: 800 };
@@ -522,7 +562,7 @@ function App() {
         t += 2600 * SPD;
         continue;
       }
-      later(() => {
+      later(() => { try {
         setStepInfo(st);
         setView(v => ({ ...(v || game), heat: st.snap.heat, k: st.snap.k, N: st.snap.N, players: st.snap.players }));
         if (st.kind === 'orders') {
@@ -556,27 +596,10 @@ function App() {
           });
         }
         if (st.kind === 'reprice') { setFaroShow(null); setFlashMap({}); }
-      }, t);
+      } catch (e) { console.error('playback step failed', e); window.__stepErr = String(e && e.stack || e); } }, t);
       t += D[st.kind] || 1000;
     }
-    later(() => {
-      setView(null);
-      setStepInfo(null);
-      setGame(final);
-      if (final.round > CFG.ROUNDS) {
-        const { final: closed, salvages } = closeDay(final);
-        setGame(closed);
-        const yp = closed.players.you;
-        setSummary({
-          pnl: yp.dayReturned - yp.dayWagered, wagered: yp.dayWagered, returned: yp.dayReturned,
-          salvages: salvages.filter(s2 => s2.pid === 'you'),
-        });
-        setPhase('close');
-        log('🔔 Closing bell 收盘!', GOLD);
-      } else {
-        setPhase('orders');
-      }
-    }, t + 300 * SPD);
+    later(() => finishRound(final), t + 300 * SPD);
   }
 
   function botName(pid) { const b = BOTS.find(b2 => b2.id === pid); return b ? b.emoji + ' ' + b.name.split(' ')[1] : pid; }
