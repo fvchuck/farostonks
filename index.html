@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Faro Stonks 法罗股市</title>
+<style>
+  html, body, #root { margin: 0; padding: 0; min-height: 100vh; background: #0b0d12; }
+  body { overflow-x: hidden; font-family: "Segoe UI", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  @keyframes flipIn { 0% { transform: rotateY(90deg); } 100% { transform: rotateY(0deg); } }
+  @keyframes popIn { 0% { transform: scale(0.6); opacity: 0; } 70% { transform: scale(1.08); } 100% { transform: scale(1); opacity: 1; } }
+  @keyframes floatUp { 0% { transform: translateY(0); opacity: 1; } 100% { transform: translateY(-34px); opacity: 0; } }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+  @keyframes shake { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-4px)} 40%{transform:translateX(4px)} 60%{transform:translateX(-3px)} 80%{transform:translateX(3px)} }
+  @keyframes goldGlow { 0%,100% { box-shadow: 0 0 6px 1px rgba(232,181,77,0.5); } 50% { box-shadow: 0 0 16px 4px rgba(232,181,77,0.9); } }
+</style>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect, useMemo, useCallback } = React;
+
+// ═══════════════════════════════════════════════════════════════
+// ENGINE — pure logic, mirrors tools/sim.mjs (validated to 96.5%
+// target RTP, no entry strategy exceeds ~98.4%)
+// ═══════════════════════════════════════════════════════════════
+const CFG = {
+  ROUNDS: 20,          // trading day length; 40 of 52 cards dealt, 12 die behind the bell
+  TARGET_RTP: 0.965,
+  SALVAGE: 0.25,       // delisting refund for positions open at market close
+  SPREAD: 0.93,        // sell value = continuation EV x spread
+  PAYOUT_CAP: 12,
+  BEAR_BONUS_RATE: 0.15,
+  BEAR_BONUS_CAP: 50,
+  TIMER_SEC: 30,
+};
+const C2 = n => (n * (n - 1)) / 2;
+const _probMemo = new Map();
+// {W: P(boom-only win), D: P(doublet), L: P(bust), X: P(expire at close)}
+function outcomeProbs(k, N, R) {
+  const key = k * 10000 + N * 100 + R;
+  if (_probMemo.has(key)) return _probMemo.get(key);
+  let res;
+  if (R <= 0 || N < 2 || k <= 0) res = { W: 0, D: 0, L: 0, X: 1 };
+  else {
+    const tot = C2(N);
+    const pD = k >= 2 ? C2(k) / tot : 0;
+    const pOne = (k * (N - k)) / tot;
+    const pNone = C2(N - k) / tot;
+    const nx = outcomeProbs(k, N - 2, R - 1);
+    res = { W: pOne / 2 + pNone * nx.W, D: pD + pNone * nx.D,
+            L: pOne / 2 + pNone * nx.L, X: pNone * nx.X };
+  }
+  _probMemo.set(key, res);
+  return res;
+}
+function basePayout(k, N, R) {
+  const { W, D, X } = outcomeProbs(k, N, R);
+  if (W <= 0) return 0;
+  const p = (CFG.TARGET_RTP - D * 0.5 - X * CFG.SALVAGE) / W;
+  return Math.min(CFG.PAYOUT_CAP, Math.max(1.05, p));
+}
+function demandMult(heat) {
+  if (heat >= 5) return 0.85;   // Crowded
+  if (heat >= 2) return 0.93;   // Hot
+  if (heat <= -2) return 1.02;  // Cold
+  return 1.0;
+}
+function demandState(heat) {
+  if (heat >= 5) return { name: 'Crowded', cn: '拥挤', color: '#ff8a3d' };
+  if (heat >= 2) return { name: 'Hot', cn: '火热', color: '#ff5b5b' };
+  if (heat <= -2) return { name: 'Cold', cn: '遇冷', color: '#5bc8ff' };
+  return { name: 'Normal', cn: '平稳', color: '#9aa3b2' };
+}
+const volState = k => [
+  { name: 'Delisted', cn: '退市' }, { name: 'Longshot', cn: '险注' },
+  { name: 'Thin', cn: '稀缺' }, { name: 'Moving', cn: '波动' }, { name: 'Active', cn: '活跃' },
+][k];
+function buyPayout(k, N, R, heat) {
+  return Math.min(CFG.PAYOUT_CAP, basePayout(k, N, R) * demandMult(heat));
+}
+function sellDemandMult(heat) { return Math.max(0.82, Math.min(1.20, 1 + heat * 0.035)); }
+function continuationEV(k, N, R, locked) {
+  const { W, D, X } = outcomeProbs(k, N, R);
+  return W * locked + D * 0.5 + X * CFG.SALVAGE;
+}
+function sellValuePerStake(k, N, R, locked, heat) {
+  return continuationEV(k, N, R, locked) * CFG.SPREAD * sellDemandMult(heat);
+}
+function blend(pos, stake, payout) {
+  if (!pos) return { stake, payout };
+  const t = pos.stake + stake;
+  return { stake: t, payout: (pos.stake * pos.payout + stake * payout) / t };
+}
+const boomPct = (k, N) => k > 0 ? (k * (N - k)) / (N * (N - 1)) : 0;       // boom-only this round
+const doubletPct = (k, N) => k >= 2 ? (k * (k - 1)) / (N * (N - 1)) : 0;
+
+// ─── companies ───
+const RANKS = [
+  { id: 0,  glyph: 'A',  name: 'Ace Dynasty',  cn: '王牌集团' },
+  { id: 1,  glyph: 'K',  name: 'King Mining',  cn: '金王矿业' },
+  { id: 2,  glyph: 'Q',  name: 'Queen Media',  cn: '凤后传媒' },
+  { id: 3,  glyph: 'J',  name: 'Jack Logistic', cn: '杰克物流' },
+  { id: 4,  glyph: '10', name: 'Ten Towers',   cn: '十全地产' },
+  { id: 5,  glyph: '9',  name: 'Nine Dragons', cn: '九龙重工' },
+  { id: 6,  glyph: '8',  name: 'Eight Fortune', cn: '发达控股' },
+  { id: 7,  glyph: '7',  name: 'Seven Star',   cn: '七星科技' },
+  { id: 8,  glyph: '6',  name: 'Six Harmony',  cn: '六顺银行' },
+  { id: 9,  glyph: '5',  name: 'Five Grain',   cn: '五谷农业' },
+  { id: 10, glyph: '4',  name: 'Four Seas',    cn: '四海航运' },
+  { id: 11, glyph: '3',  name: 'Three Energy', cn: '三元能源' },
+  { id: 12, glyph: '2',  name: 'Two Rail',     cn: '双轨铁路' },
+];
+
+// ─── bots ───
+const BOTS = [
+  { id: 'dragon', name: '阿龙 Dragon', emoji: '🐉', style: 'Momentum 追涨', color: '#ff5b5b' },
+  { id: 'fox',    name: '老狐 Fox',    emoji: '🦊', style: 'Contrarian 逆向', color: '#e8b54d' },
+  { id: 'whale',  name: '鲸哥 Whale',  emoji: '🐋', style: 'High Roller 豪客', color: '#5b8aff' },
+  { id: 'turtle', name: '小龟 Turtle', emoji: '🐢', style: 'Cautious 稳健', color: '#3ddc97' },
+];
+
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function newDay(day, bankrolls) {
+  return {
+    day,
+    round: 1,
+    shoe: shuffle(Array.from({ length: 52 }, (_, i) => i % 13)),
+    shoeIdx: 0,
+    k: Array(13).fill(4),
+    N: 52,
+    heat: Array(13).fill(0),
+    lastBust: null, lastBoom: null,
+    players: Object.fromEntries(['you', ...BOTS.map(b => b.id)].map(id => [
+      id, { bankroll: bankrolls?.[id] ?? 1000, pos: {}, bear: null,
+            dayWagered: 0, dayReturned: 0 },
+    ])),
+    bankruptLastRound: false,
+  };
+}
+const roundsLeft = g => CFG.ROUNDS - g.round + 1;
+
+// Bot decisions — must be readable: each personality follows its style tag.
+function botDecide(bot, g) {
+  const me = g.players[bot.id];
+  const R = roundsLeft(g);
+  const live = RANKS.filter(r => g.k[r.id] > 0);
+  const held = Object.keys(me.pos).map(Number);
+  const o = { buy: null, sells: [], bear: null };
+  const aff = s => me.bankroll >= s;
+  if (bot.id === 'dragon') {
+    const hot = live.filter(r => g.heat[r.id] >= 1).sort((a, b) => g.heat[b.id] - g.heat[a.id]);
+    if (hot.length && Math.random() < 0.85 && aff(30)) o.buy = { rank: hot[0].id, stake: 30 };
+    else if (Math.random() < 0.3 && live.length && aff(20)) o.buy = { rank: live[Math.floor(Math.random() * live.length)].id, stake: 20 };
+    o.sells = held.filter(id => g.heat[id] <= -1 && Math.random() < 0.7);
+  } else if (bot.id === 'fox') {
+    const cold = live.filter(r => !me.pos[r.id]).sort((a, b) => g.heat[a.id] - g.heat[b.id]);
+    if (cold.length && g.heat[cold[0].id] <= 0 && Math.random() < 0.65 && aff(25)) o.buy = { rank: cold[0].id, stake: 25 };
+    o.sells = held.filter(id => g.heat[id] >= 3 && Math.random() < 0.85);
+    const dipped = held.filter(id => g.heat[id] <= -1 && !o.sells.includes(id));
+    if (dipped.length && Math.random() < 0.3) o.bear = dipped[0];
+  } else if (bot.id === 'whale') {
+    if (Math.random() < 0.55) {
+      const pool = R <= 8 ? live.filter(r => g.k[r.id] <= 2) : live;
+      const pick = (pool.length ? pool : live)[Math.floor(Math.random() * Math.max(1, (pool.length ? pool : live).length))];
+      const stake = Math.random() < 0.3 ? 150 : 80;
+      if (pick && aff(stake)) o.buy = { rank: pick.id, stake };
+    }
+    o.sells = held.filter(() => Math.random() < 0.08);
+  } else if (bot.id === 'turtle') {
+    const safe = live.filter(r => g.k[r.id] >= 3 && g.heat[r.id] < 2 && !me.pos[r.id]);
+    if (safe.length && Math.random() < 0.5 && aff(10)) o.buy = { rank: safe[Math.floor(Math.random() * safe.length)].id, stake: 10 };
+    o.sells = held.filter(id => g.heat[id] >= 2 && Math.random() < 0.6);
+    if (g.bankruptLastRound) {
+      held.forEach(id => { if (!o.sells.includes(id) && Math.random() < 0.5) o.sells.push(id); });
+      const rest = held.filter(id => !o.sells.includes(id));
+      if (rest.length && Math.random() < 0.4) o.bear = rest[0];
+    }
+  }
+  if (o.bear != null && o.sells.includes(o.bear)) o.bear = null; // can't sell + bear same rank
+  return o;
+}
+
+// Resolve a full round. Returns {steps, final}. Steps carry display
+// snapshots; `final` is committed after playback.
+function resolveRound(g, allOrders) {
+  const s = JSON.parse(JSON.stringify(g));
+  const steps = [];
+  const R = roundsLeft(s);
+  const ids = Object.keys(allOrders);
+  const snap = () => ({
+    heat: [...s.heat], k: [...s.k], N: s.N,
+    players: JSON.parse(JSON.stringify(s.players)),
+  });
+
+  // 1) reveal orders
+  steps.push({ kind: 'orders', orders: JSON.parse(JSON.stringify(allOrders)), snap: snap() });
+
+  // 2) buy pressure first — everyone's entry priced at post-pressure heat
+  const buyUnits = Array(13).fill(0);
+  for (const pid of ids) {
+    const b = allOrders[pid].buy;
+    if (b && s.k[b.rank] > 0 && s.players[pid].bankroll >= b.stake)
+      buyUnits[b.rank] += b.stake >= 80 ? 2 : 1;
+  }
+  const entries = [];
+  for (const pid of ids) {
+    const b = allOrders[pid].buy;
+    if (!b || s.k[b.rank] <= 0) continue;
+    const pl = s.players[pid];
+    if (pl.bankroll < b.stake) continue;
+    const pay = buyPayout(s.k[b.rank], s.N, R, s.heat[b.rank] + buyUnits[b.rank]);
+    pl.bankroll -= b.stake;
+    pl.dayWagered += b.stake;
+    pl.pos[b.rank] = blend(pl.pos[b.rank], b.stake, pay);
+    entries.push({ pid, rank: b.rank, stake: b.stake, payout: pay });
+  }
+  for (let i = 0; i < 13; i++) s.heat[i] += buyUnits[i];
+  steps.push({ kind: 'buys', entries, snap: snap() });
+
+  // 3) sells execute at post-buy-pressure prices
+  const sellUnits = Array(13).fill(0);
+  const sellExecs = [];
+  for (const pid of ids) {
+    for (const rid of allOrders[pid].sells || []) {
+      const pl = s.players[pid];
+      const pos = pl.pos[rid];
+      if (!pos) continue;
+      const val = pos.stake * sellValuePerStake(s.k[rid], s.N, R, pos.payout, s.heat[rid]);
+      pl.bankroll += val;
+      pl.dayReturned += val;
+      delete pl.pos[rid];
+      sellUnits[rid] += 1;
+      sellExecs.push({ pid, rank: rid, stake: pos.stake, value: val });
+    }
+  }
+  for (let i = 0; i < 13; i++) s.heat[i] -= sellUnits[i];
+  if (sellExecs.length) steps.push({ kind: 'sells', execs: sellExecs, snap: snap() });
+
+  // 4) bear market bonus on strong sell pressure
+  const bearBonuses = [];
+  for (const pid of ids) {
+    const br = allOrders[pid].bear;
+    if (br == null) continue;
+    const pl = s.players[pid];
+    if (!pl.pos[br]) continue;
+    pl.bear = br;
+    if (sellUnits[br] >= 2) {
+      const bonus = Math.min(CFG.BEAR_BONUS_CAP, pl.pos[br].stake * CFG.BEAR_BONUS_RATE);
+      pl.bankroll += bonus;
+      pl.dayReturned += bonus;
+      bearBonuses.push({ pid, rank: br, bonus });
+    }
+  }
+  const anyBears = ids.some(pid => allOrders[pid].bear != null && s.players[pid].bear != null);
+  if (anyBears || bearBonuses.length) steps.push({ kind: 'bear', bonuses: bearBonuses, bears: ids.filter(p => s.players[p].bear != null).map(p => ({ pid: p, rank: s.players[p].bear })), snap: snap() });
+
+  // 5) faro reveal — bust card first, then boom card
+  const bust = s.shoe[s.shoeIdx], boom = s.shoe[s.shoeIdx + 1];
+  s.shoeIdx += 2;
+  steps.push({ kind: 'faro', bust, boom, snap: snap() });
+
+  // 6) resolutions
+  const resolutions = [];
+  const isDoublet = bust === boom;
+  for (const pid of ids) {
+    const pl = s.players[pid];
+    for (const ridStr of Object.keys(pl.pos)) {
+      const rid = Number(ridStr);
+      if (rid !== bust && rid !== boom) continue;
+      const pos = pl.pos[rid];
+      const beared = pl.bear === rid;
+      let kind, amount = 0;
+      if (isDoublet) { kind = 'doublet'; amount = pos.stake * 0.5; }
+      else if (rid === boom) {
+        if (beared) { kind = 'bearMiss'; amount = 0; }
+        else { kind = 'boom'; amount = pos.stake * pos.payout; }
+      } else {
+        if (beared) { kind = 'bearWin'; amount = pos.stake * pos.payout; }
+        else { kind = 'bust'; amount = 0; }
+      }
+      pl.bankroll += amount;
+      pl.dayReturned += amount;
+      delete pl.pos[rid];
+      resolutions.push({ pid, rank: rid, kind, amount, stake: pos.stake });
+    }
+    pl.bear = null;
+  }
+  if (isDoublet) s.k[bust] = Math.max(0, s.k[bust] - 2);
+  else { s.k[bust] -= 1; s.k[boom] -= 1; }
+  s.N -= 2;
+  s.lastBust = bust; s.lastBoom = boom;
+  s.bankruptLastRound = resolutions.some(r => r.kind === 'bust');
+  steps.push({ kind: 'resolve', resolutions, isDoublet, bust, boom, snap: snap() });
+
+  // 7) reprice: heat decays toward 0
+  for (let i = 0; i < 13; i++) s.heat[i] = Math.trunc(s.heat[i] / 2);
+  steps.push({ kind: 'reprice', snap: snap() });
+
+  s.round += 1;
+  return { steps, final: s };
+}
+
+// market close: salvage all open positions
+function closeDay(g) {
+  const s = JSON.parse(JSON.stringify(g));
+  const salvages = [];
+  for (const pid of Object.keys(s.players)) {
+    const pl = s.players[pid];
+    for (const rid of Object.keys(pl.pos)) {
+      const ref = pl.pos[rid].stake * CFG.SALVAGE;
+      pl.bankroll += ref;
+      pl.dayReturned += ref;
+      salvages.push({ pid, rank: Number(rid), stake: pl.pos[rid].stake, refund: ref });
+      delete pl.pos[rid];
+    }
+  }
+  return { final: s, salvages };
+}
+
+// ═══════════════════════════════════════════════════════════════
+// UI
+// ═══════════════════════════════════════════════════════════════
+const $ = (n, d = 0) => n.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const GOLD = '#e8b54d', RED = '#ff5b5b', GREEN = '#3ddc97', DIM = '#9aa3b2';
+
+function Pips({ k }) {
+  return (
+    <div style={{ display: 'flex', gap: 3, justifyContent: 'center' }}>
+      {[0, 1, 2, 3].map(i => (
+        <div key={i} style={{
+          width: 7, height: 10, borderRadius: 2,
+          background: i < k ? GOLD : 'rgba(255,255,255,0.10)',
+          border: i < k ? 'none' : '1px solid rgba(255,255,255,0.12)',
+        }} />
+      ))}
+    </div>
+  );
+}
+
+function Tile({ r, g, you, quote, onTap, flash, pendingMark }) {
+  const k = g.k[r.id];
+  const heat = g.heat[r.id];
+  const ds = demandState(heat);
+  const pos = you.pos[r.id];
+  const delisted = k <= 0;
+  let bg = '#151923', border = 'rgba(255,255,255,0.08)';
+  if (flash === 'boom') { bg = '#3a2410'; border = GOLD; }
+  else if (flash === 'bust') { bg = '#10291f'; border = GREEN; }
+  else if (flash === 'doublet') { bg = '#2a1a2e'; border = '#c95bff'; }
+  else if (pos) border = 'rgba(232,181,77,0.55)';
+  return (
+    <div onClick={() => !delisted && onTap(r.id)} style={{
+      background: bg, border: `1.5px solid ${border}`, borderRadius: 10,
+      padding: '6px 4px 5px', textAlign: 'center', position: 'relative',
+      opacity: delisted ? 0.35 : 1, cursor: delisted ? 'default' : 'pointer',
+      animation: flash === 'bust' ? 'shake 0.5s' : flash === 'boom' ? 'goldGlow 0.9s 2' : 'none',
+      transition: 'background 0.4s, border-color 0.4s',
+    }}>
+      {pendingMark && <div style={{ position: 'absolute', top: -6, right: -4, fontSize: 11, background: '#252c3b', border: `1px solid ${GOLD}`, borderRadius: 8, padding: '0 5px', color: GOLD, zIndex: 2 }}>{pendingMark}</div>}
+      <div style={{ fontSize: 19, fontWeight: 800, color: '#fff', lineHeight: '20px' }}>{r.glyph}</div>
+      <div style={{ fontSize: 8, color: DIM, whiteSpace: 'nowrap', overflow: 'hidden' }}>{r.name}</div>
+      <div style={{ margin: '3px 0' }}><Pips k={k} /></div>
+      {delisted ? (
+        <div style={{ fontSize: 10, color: DIM, fontWeight: 700 }}>退市 OUT</div>
+      ) : (
+        <div style={{ fontSize: 13, fontWeight: 800, color: heat >= 2 ? RED : heat <= -2 ? '#5bc8ff' : '#e8e2d5' }}>
+          {quote.toFixed(2)}x
+        </div>
+      )}
+      <div style={{ fontSize: 8, color: ds.color, fontWeight: 600 }}>{delisted ? '—' : `${ds.cn} ${ds.name}`}</div>
+      {pos && <div style={{
+        marginTop: 3, fontSize: 9, background: 'rgba(232,181,77,0.14)', borderRadius: 5,
+        color: GOLD, fontWeight: 700, padding: '1px 0',
+      }}>${$(pos.stake)} @ {pos.payout.toFixed(2)}x</div>}
+    </div>
+  );
+}
+
+function FaroCard({ rank, label, cn, color, revealed }) {
+  const r = rank != null ? RANKS[rank] : null;
+  return (
+    <div style={{ textAlign: 'center' }}>
+      <div style={{ fontSize: 12, color, fontWeight: 800, marginBottom: 6, letterSpacing: 1 }}>{cn} {label}</div>
+      <div style={{
+        width: 86, height: 120, borderRadius: 10, margin: '0 auto',
+        background: revealed ? '#f5efe2' : 'linear-gradient(135deg,#1c2333,#2a3349)',
+        border: `2.5px solid ${color}`, display: 'flex', alignItems: 'center', justifyContent: 'center',
+        flexDirection: 'column', animation: revealed ? 'flipIn 0.45s ease-out' : 'none',
+        boxShadow: revealed ? `0 0 24px ${color}66` : 'none',
+      }}>
+        {revealed && r ? (
+          <React.Fragment>
+            <div style={{ fontSize: 38, fontWeight: 900, color: '#1a1a22' }}>{r.glyph}</div>
+            <div style={{ fontSize: 10, color: '#555', marginTop: 2 }}>{r.name}</div>
+            <div style={{ fontSize: 10, color: '#888' }}>{r.cn}</div>
+          </React.Fragment>
+        ) : (
+          <div style={{ fontSize: 26, opacity: 0.4 }}>🂠</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [bankrollSeed] = useState(() => {
+    const v = localStorage.getItem('fs_bankroll');
+    return v ? Number(v) : 1000;
+  });
+  const [dayNum, setDayNum] = useState(() => Number(localStorage.getItem('fs_day') || 1));
+  const [game, setGame] = useState(() => newDay(Number(localStorage.getItem('fs_day') || 1), { you: bankrollSeed }));
+  const [view, setView] = useState(null);          // playback snapshot override
+  const [phase, setPhase] = useState('orders');    // orders | playback | close
+  const [stepInfo, setStepInfo] = useState(null);  // current playback step
+  const [faroShow, setFaroShow] = useState(null);  // {bust, boom, bustUp, boomUp}
+  const [flashMap, setFlashMap] = useState({});    // rankId -> 'boom'|'bust'|'doublet'
+  const [sheet, setSheet] = useState(null);        // rank id for detail sheet
+  const [pending, setPending] = useState({ buy: null, actions: {} });
+  const [stake, setStake] = useState(25);
+  const [timer, setTimer] = useState(CFG.TIMER_SEC);
+  const [ticker, setTicker] = useState([{ t: 'Market open 开市 — Day ' + (localStorage.getItem('fs_day') || 1), c: GOLD }]);
+  const [botOrders, setBotOrders] = useState(null);
+  const [tells, setTells] = useState([]);
+  const [summary, setSummary] = useState(null);
+  const [help, setHelp] = useState(() => !localStorage.getItem('fs_seenHelp'));
+  const timeouts = useRef([]);
+  const later = (fn, ms) => timeouts.current.push(setTimeout(fn, ms));
+
+  const g = view || game;
+  const you = g.players.you;
+  const R = roundsLeft(game);
+
+  const log = (t, c = DIM) => setTicker(tk => [{ t, c }, ...tk].slice(0, 40));
+
+  // bots decide at round start; tells leak from real decisions
+  useEffect(() => {
+    if (phase !== 'orders') return;
+    const orders = {};
+    BOTS.forEach(b => { orders[b.id] = botDecide(b, game); });
+    setBotOrders(orders);
+    const newTells = [];
+    BOTS.forEach(b => {
+      const o = orders[b.id];
+      if (o.buy && Math.random() < 0.45) {
+        const truthful = Math.random() < 0.75;
+        const rid = truthful ? o.buy.rank : Math.floor(Math.random() * 13);
+        if (game.k[rid] > 0) newTells.push(`${b.emoji} ${b.name.split(' ')[0]} 盯上了 ${RANKS[rid].glyph} ${RANKS[rid].name}...`);
+      } else if (o.sells.length && Math.random() < 0.35) {
+        newTells.push(`${b.emoji} ${b.name.split(' ')[0]} looks ready to dump 想抛...`);
+      }
+    });
+    setTells(newTells.slice(0, 2));
+    setTimer(CFG.TIMER_SEC);
+  }, [phase, game.round, game.day]);
+
+  // countdown
+  useEffect(() => {
+    if (phase !== 'orders' || help || summary) return;
+    if (timer <= 0) { lockIn(); return; }
+    const id = setTimeout(() => setTimer(t => t - 1), 1000);
+    return () => clearTimeout(id);
+  }, [timer, phase, help, summary]);
+
+  useEffect(() => () => timeouts.current.forEach(clearTimeout), []);
+
+  // dev/test hook (harmless in prod; lets automated playtests drive rounds)
+  useEffect(() => {
+    window.__fs = {
+      buy: (rid, stk) => setPending(p => ({ ...p, buy: { rank: rid, stake: stk || 25 } })),
+      act: (rid, a) => toggleAction(rid, a),
+      lock: lockIn,
+      freeze: () => setTimer(9999),
+      state: () => ({ phase, round: game.round, day: game.day, you: game.players.you, k: game.k, heat: game.heat, pending }),
+    };
+  });
+
+  useEffect(() => {
+    localStorage.setItem('fs_bankroll', String(Math.round(game.players.you.bankroll)));
+    localStorage.setItem('fs_day', String(dayNum));
+  }, [game, dayNum]);
+
+  const quoteFor = rid => buyPayout(g.k[rid], g.N, roundsLeft(g), g.heat[rid]);
+
+  function lockIn() {
+    if (phase !== 'orders' || !botOrders) return;
+    setPhase('playback');
+    setSheet(null);
+    const myOrders = {
+      buy: pending.buy,
+      sells: Object.keys(pending.actions).filter(k2 => pending.actions[k2] === 'sell').map(Number),
+      bear: Object.keys(pending.actions).find(k2 => pending.actions[k2] === 'bear') != null
+        ? Number(Object.keys(pending.actions).find(k2 => pending.actions[k2] === 'bear')) : null,
+    };
+    const all = { you: myOrders, ...botOrders };
+    const { steps, final } = resolveRound(game, all);
+    setPending({ buy: null, actions: {} });
+    playSteps(steps, final);
+  }
+
+  function playSteps(steps, final) {
+    const SPD = window.__fsFast ? 0.08 : 1; // test fast-forward
+    let t = 200 * SPD;
+    const D0 = { orders: 1700, buys: 1400, sells: 1400, bear: 1100, faro: 0, resolve: 2100, reprice: 800 };
+    const D = Object.fromEntries(Object.entries(D0).map(([k2, v]) => [k2, v * SPD]));
+    for (const st of steps) {
+      if (st.kind === 'faro') {
+        later(() => { setStepInfo(st); setFaroShow({ bust: st.bust, boom: st.boom, bustUp: false, boomUp: false }); }, t);
+        later(() => setFaroShow(f => f && { ...f, bustUp: true }), t + 600 * SPD);
+        later(() => setFaroShow(f => f && { ...f, boomUp: true }), t + 1500 * SPD);
+        t += 2600 * SPD;
+        continue;
+      }
+      later(() => {
+        setStepInfo(st);
+        setView(v => ({ ...(v || game), heat: st.snap.heat, k: st.snap.k, N: st.snap.N, players: st.snap.players }));
+        if (st.kind === 'orders') {
+          const n = Object.values(st.orders).filter(o => o.buy).length;
+          log(`Orders revealed 亮单 — ${n} buys, ${Object.values(st.orders).reduce((a, o) => a + (o.sells || []).length, 0)} sells`);
+        }
+        if (st.kind === 'buys') st.entries.forEach(e => {
+          if (e.pid === 'you') log(`You bought ${RANKS[e.rank].glyph} $${$(e.stake)} @ ${e.payout.toFixed(2)}x`, GOLD);
+        });
+        if (st.kind === 'sells') st.execs.forEach(e => {
+          if (e.pid === 'you') log(`Sold ${RANKS[e.rank].glyph} for $${$(e.value, 2)}`, GREEN);
+          else log(`${botName(e.pid)} sold ${RANKS[e.rank].glyph}`, DIM);
+        });
+        if (st.kind === 'bear') st.bonuses.forEach(b => {
+          log(`${b.pid === 'you' ? 'You' : botName(b.pid)} 🐻 bear bonus +$${$(b.bonus, 2)} on ${RANKS[b.rank].glyph}`, '#c95bff');
+        });
+        if (st.kind === 'resolve') {
+          const fm = {};
+          if (st.isDoublet) fm[st.bust] = 'doublet';
+          else { fm[st.boom] = 'boom'; fm[st.bust] = 'bust'; }
+          setFlashMap(fm);
+          if (st.isDoublet) log(`DOUBLET! ${RANKS[st.bust].glyph} split — half back 对子分牌`, '#c95bff');
+          else log(`涨 ${RANKS[st.boom].glyph} ${RANKS[st.boom].name} ACQUIRED · 跌 ${RANKS[st.bust].glyph} ${RANKS[st.bust].name} BANKRUPT`, GOLD);
+          st.resolutions.forEach(r => {
+            if (r.pid !== 'you') return;
+            if (r.kind === 'boom') log(`💰 Your ${RANKS[r.rank].glyph} paid $${$(r.amount, 2)}!`, GOLD);
+            if (r.kind === 'bust') log(`💥 Your ${RANKS[r.rank].glyph} went bankrupt. -$${$(r.stake)}`, RED);
+            if (r.kind === 'doublet') log(`Your ${RANKS[r.rank].glyph} split: $${$(r.amount, 2)} back`, '#c95bff');
+            if (r.kind === 'bearWin') log(`🐻 Bear WIN on ${RANKS[r.rank].glyph}: +$${$(r.amount, 2)}`, '#c95bff');
+            if (r.kind === 'bearMiss') log(`🐻 Bear missed — ${RANKS[r.rank].glyph} boomed without you`, RED);
+          });
+        }
+        if (st.kind === 'reprice') { setFaroShow(null); setFlashMap({}); }
+      }, t);
+      t += D[st.kind] || 1000;
+    }
+    later(() => {
+      setView(null);
+      setStepInfo(null);
+      setGame(final);
+      if (final.round > CFG.ROUNDS) {
+        const { final: closed, salvages } = closeDay(final);
+        setGame(closed);
+        const yp = closed.players.you;
+        setSummary({
+          pnl: yp.dayReturned - yp.dayWagered, wagered: yp.dayWagered, returned: yp.dayReturned,
+          salvages: salvages.filter(s2 => s2.pid === 'you'),
+        });
+        setPhase('close');
+        log('🔔 Closing bell 收盘!', GOLD);
+      } else {
+        setPhase('orders');
+      }
+    }, t + 300 * SPD);
+  }
+
+  function botName(pid) { const b = BOTS.find(b2 => b2.id === pid); return b ? b.emoji + ' ' + b.name.split(' ')[1] : pid; }
+
+  function startNextDay() {
+    const nd = dayNum + 1;
+    setDayNum(nd);
+    const bks = Object.fromEntries(Object.entries(game.players).map(([id, p]) => [id, Math.max(p.bankroll, id === 'you' ? p.bankroll : 400)]));
+    if (bks.you < 10) { bks.you = 1000; log('Credit line extended +$1000 续命资金', GOLD); }
+    setGame(newDay(nd, bks));
+    setSummary(null);
+    setPhase('orders');
+    log(`Market open 开市 — Day ${nd}`, GOLD);
+  }
+
+  // ── pending order helpers ──
+  const myBuyCost = pending.buy ? pending.buy.stake : 0;
+  function setBuy(rid) {
+    if (you.bankroll < stake) return;
+    setPending(p => ({ ...p, buy: { rank: rid, stake } }));
+  }
+  function toggleAction(rid, act) {
+    setPending(p => {
+      const a = { ...p.actions };
+      if (a[rid] === act) delete a[rid];
+      else {
+        if (act === 'bear') Object.keys(a).forEach(k2 => { if (a[k2] === 'bear') delete a[k2]; }); // one bear max
+        a[rid] = act;
+      }
+      return { ...p, actions: a };
+    });
+  }
+
+  const ordersLocked = phase !== 'orders';
+
+  // ─── render ───
+  return (
+    <div style={{ maxWidth: 430, margin: '0 auto', minHeight: '100vh', color: '#e8e2d5', display: 'flex', flexDirection: 'column', position: 'relative', paddingBottom: 96 }}>
+
+      {/* top bar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px 6px' }}>
+        <div>
+          <div style={{ fontSize: 10, color: DIM }}>BANKROLL 资金</div>
+          <div style={{ fontSize: 20, fontWeight: 800, color: GOLD }}>${$(you.bankroll, 0)}</div>
+        </div>
+        <div style={{ textAlign: 'center' }}>
+          <div style={{ fontSize: 13, fontWeight: 800, letterSpacing: 1 }}>FARO STONKS <span style={{ color: RED }}>法罗股市</span></div>
+          <div style={{ fontSize: 10, color: DIM }}>Day {g.day} · Round {Math.min(g.round, CFG.ROUNDS)}/{CFG.ROUNDS}</div>
+        </div>
+        <div style={{ textAlign: 'right' }}>
+          <div style={{ fontSize: 10, color: DIM }}>🔔 CLOSE 收盘</div>
+          <div style={{ fontSize: 16, fontWeight: 800, color: roundsLeft(g) <= 3 ? RED : '#fff' }}>
+            {Math.max(0, CFG.ROUNDS - g.round + 1)} rounds
+          </div>
+        </div>
+      </div>
+
+      {/* shoe progress */}
+      <div style={{ margin: '0 12px 8px', height: 5, background: 'rgba(255,255,255,0.07)', borderRadius: 3 }}>
+        <div style={{ width: `${(g.shoeIdx / 40) * 100}%`, height: '100%', background: `linear-gradient(90deg,${GOLD},${RED})`, borderRadius: 3, transition: 'width 0.6s' }} />
+      </div>
+
+      {/* ticker */}
+      <div style={{ margin: '0 12px 8px', fontSize: 11, height: 16, overflow: 'hidden', color: ticker[0]?.c, whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
+        {ticker[0]?.t}
+      </div>
+
+      {/* tells */}
+      {phase === 'orders' && tells.length > 0 && (
+        <div style={{ margin: '0 12px 8px', padding: '6px 10px', background: 'rgba(91,138,255,0.08)', border: '1px solid rgba(91,138,255,0.25)', borderRadius: 8, fontSize: 11, color: '#aebfe8' }}>
+          {tells.map((t, i) => <div key={i}>👂 {t}</div>)}
+        </div>
+      )}
+
+      {/* market grid */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, padding: '0 12px' }}>
+        {RANKS.map(r => {
+          let mark = null;
+          if (pending.buy?.rank === r.id) mark = `BUY $${pending.buy.stake}`;
+          else if (pending.actions[r.id] === 'sell') mark = 'SELL';
+          else if (pending.actions[r.id] === 'bear') mark = '🐻 BEAR';
+          return <Tile key={r.id} r={r} g={g} you={g.players.you} quote={quoteFor(r.id)}
+            onTap={setSheet} flash={flashMap[r.id]} pendingMark={mark} />;
+        })}
+        {/* deck tile */}
+        <div style={{ background: '#11141c', border: '1px dashed rgba(255,255,255,0.15)', borderRadius: 10, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 6 }}>
+          <div style={{ fontSize: 18 }}>🂠</div>
+          <div style={{ fontSize: 12, fontWeight: 800 }}>{52 - g.shoeIdx}</div>
+          <div style={{ fontSize: 8, color: DIM }}>in shoe 牌靴</div>
+        </div>
+      </div>
+
+      {/* room — bots */}
+      <div style={{ display: 'flex', gap: 6, padding: '10px 12px 4px' }}>
+        {BOTS.map(b => {
+          const bp = g.players[b.id];
+          const showOrder = stepInfo && stepInfo.kind !== 'reprice' && botOrders && botOrders[b.id];
+          let bubble = null;
+          if (showOrder) {
+            const o = botOrders[b.id];
+            const parts = [];
+            if (o.buy) parts.push(`买 ${RANKS[o.buy.rank].glyph} $${o.buy.stake}`);
+            if (o.sells.length) parts.push(`卖 ${o.sells.map(s2 => RANKS[s2].glyph).join(',')}`);
+            if (o.bear != null) parts.push(`🐻 ${RANKS[o.bear].glyph}`);
+            bubble = parts.length ? parts.join(' · ') : 'HOLD';
+          }
+          return (
+            <div key={b.id} style={{ flex: 1, background: '#12151e', borderRadius: 9, padding: '6px 4px', textAlign: 'center', border: `1px solid ${bubble ? b.color + '88' : 'rgba(255,255,255,0.06)'}`, position: 'relative' }}>
+              <div style={{ fontSize: 16 }}>{b.emoji}</div>
+              <div style={{ fontSize: 8, color: '#cfd6e4', fontWeight: 700 }}>{b.name.split(' ')[0]}</div>
+              <div style={{ fontSize: 7, color: b.color }}>{b.style}</div>
+              <div style={{ fontSize: 8, color: DIM }}>${$(bp.bankroll)}</div>
+              {bubble && (
+                <div style={{ position: 'absolute', top: -10, left: '50%', transform: 'translateX(-50%)', background: '#222a3a', border: `1px solid ${b.color}`, borderRadius: 6, fontSize: 8, padding: '1px 5px', whiteSpace: 'nowrap', color: '#fff', zIndex: 3, animation: 'popIn 0.3s' }}>
+                  {bubble}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* event feed */}
+      <div style={{ margin: '6px 12px', flex: 1, minHeight: 60, maxHeight: 110, overflowY: 'auto', background: 'rgba(255,255,255,0.03)', borderRadius: 8, padding: '6px 9px', fontSize: 10.5, lineHeight: '15px' }}>
+        {ticker.slice(0, 12).map((e, i) => <div key={i} style={{ color: e.c, opacity: i === 0 ? 1 : 0.65 }}>{e.t}</div>)}
+      </div>
+
+      {/* bottom action bar */}
+      <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, maxWidth: 430, margin: '0 auto', background: 'linear-gradient(180deg, rgba(11,13,18,0), #0b0d12 28%)', padding: '14px 12px 12px', zIndex: 5 }}>
+        {phase === 'orders' && (
+          <React.Fragment>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 8, alignItems: 'center' }}>
+              <div style={{ fontSize: 10, color: DIM }}>STAKE</div>
+              {[10, 25, 50, 100].map(s2 => (
+                <div key={s2} onClick={() => setStake(s2)} style={{
+                  padding: '4px 10px', borderRadius: 14, fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                  background: stake === s2 ? GOLD : 'rgba(255,255,255,0.07)',
+                  color: stake === s2 ? '#14161c' : '#cfd6e4',
+                }}>${s2}</div>
+              ))}
+              <div style={{ flex: 1 }} />
+              <div style={{ fontSize: 12, color: timer <= 8 ? RED : DIM, fontWeight: 700, animation: timer <= 8 ? 'pulse 1s infinite' : 'none' }}>⏱ {timer}s</div>
+            </div>
+            <div onClick={lockIn} style={{
+              background: `linear-gradient(135deg, ${RED}, #c93b3b)`, borderRadius: 12, textAlign: 'center',
+              padding: '12px 0', fontWeight: 900, fontSize: 16, letterSpacing: 2, cursor: 'pointer', color: '#fff',
+              boxShadow: '0 4px 18px rgba(255,91,91,0.35)',
+            }}>
+              LOCK IN 锁定 {pending.buy || Object.keys(pending.actions).length ? `(${[pending.buy && 'BUY', ...Object.values(pending.actions).map(a => a.toUpperCase())].filter(Boolean).join('+')})` : '(HOLD)'}
+            </div>
+          </React.Fragment>
+        )}
+        {phase === 'playback' && (
+          <div style={{ textAlign: 'center', fontSize: 13, color: DIM, padding: '14px 0', fontWeight: 700, letterSpacing: 1 }}>
+            {stepInfo ? ({ orders: '📢 ORDERS REVEALED 亮单', buys: '📈 BUY PRESSURE 买压', sells: '💱 SELLS EXECUTE 卖出', bear: '🐻 BEAR MARKET 空头', faro: '🎴 THE TURN 开牌…', resolve: '⚖️ RESOLUTION 结算', reprice: '🔁 REPRICING 重新定价' })[stepInfo.kind] : '…'}
+          </div>
+        )}
+      </div>
+
+      {/* faro reveal overlay */}
+      {faroShow && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(5,6,10,0.82)', zIndex: 30, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', gap: 26, animation: 'popIn 0.35s' }}>
+            <FaroCard rank={faroShow.bust} label="BUST" cn="跌·破产" color={GREEN} revealed={faroShow.bustUp} />
+            <FaroCard rank={faroShow.boom} label="BOOM" cn="涨·收购" color={RED} revealed={faroShow.boomUp} />
+          </div>
+        </div>
+      )}
+
+      {/* rank detail sheet */}
+      {sheet != null && phase === 'orders' && (() => {
+        const rid = sheet, r = RANKS[rid];
+        const k = game.k[rid], N = game.N, heat = game.heat[rid];
+        const pos = you.pos[rid];
+        const quote = quoteFor(rid);
+        const op = outcomeProbs(k, N, R);
+        const sv = pos ? pos.stake * sellValuePerStake(k, N, R, pos.payout, heat) : 0;
+        const ds = demandState(heat);
+        const act = pending.actions[rid];
+        const affordable = you.bankroll - myBuyCost >= 0;
+        const Row = ({ l, v, c }) => (
+          <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontSize: 12 }}>
+            <span style={{ color: DIM }}>{l}</span><span style={{ fontWeight: 700, color: c || '#e8e2d5' }}>{v}</span>
+          </div>
+        );
+        return (
+          <div onClick={() => setSheet(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 20, display: 'flex', alignItems: 'flex-end' }}>
+            <div onClick={e => e.stopPropagation()} style={{ width: '100%', maxWidth: 430, margin: '0 auto', background: '#161a24', borderRadius: '18px 18px 0 0', padding: '16px 18px 22px', border: '1px solid rgba(255,255,255,0.09)', borderBottom: 'none' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                <div style={{ fontSize: 30, fontWeight: 900 }}>{r.glyph}</div>
+                <div>
+                  <div style={{ fontWeight: 800, fontSize: 15 }}>{r.name} <span style={{ color: DIM, fontWeight: 400 }}>{r.cn}</span></div>
+                  <div style={{ fontSize: 11, color: ds.color }}>{volState(k).name} {volState(k).cn} · {ds.name} {ds.cn}</div>
+                </div>
+                <div style={{ flex: 1 }} />
+                <Pips k={k} />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 18 }}>
+                <div>
+                  <Row l="Buy now 现价" v={quote.toFixed(2) + 'x'} c={GOLD} />
+                  <Row l="Boom this round" v={(boomPct(k, N) * 100).toFixed(1) + '%'} />
+                  <Row l="Bust this round" v={(boomPct(k, N) * 100).toFixed(1) + '%'} />
+                  <Row l="Doublet risk" v={(doubletPct(k, N) * 100).toFixed(2) + '%'} />
+                </div>
+                <div>
+                  <Row l="Resolves by close" v={((1 - op.X) * 100).toFixed(0) + '%'} />
+                  {pos && <Row l="Your payout 锁定" v={pos.payout.toFixed(2) + 'x'} c={GOLD} />}
+                  {pos && <Row l="Your stake" v={'$' + $(pos.stake)} />}
+                  {pos && <Row l="Sell value 卖价" v={'$' + $(sv, 2)} c={sv >= pos.stake ? GREEN : RED} />}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+                <div onClick={() => { if (affordable && game.k[rid] > 0 && you.bankroll >= stake) { setBuy(rid); setSheet(null); } }} style={{
+                  flex: 1, textAlign: 'center', padding: '11px 0', borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: 'pointer',
+                  background: pending.buy?.rank === rid ? GOLD : 'rgba(232,181,77,0.16)', color: pending.buy?.rank === rid ? '#14161c' : GOLD,
+                  border: `1px solid ${GOLD}55`, opacity: you.bankroll >= stake ? 1 : 0.4,
+                }}>BUY 买入 ${stake}</div>
+                {pos && act !== 'bear' && (
+                  <div onClick={() => { toggleAction(rid, 'sell'); setSheet(null); }} style={{
+                    flex: 1, textAlign: 'center', padding: '11px 0', borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: 'pointer',
+                    background: act === 'sell' ? GREEN : 'rgba(61,220,151,0.14)', color: act === 'sell' ? '#14161c' : GREEN, border: `1px solid ${GREEN}55`,
+                  }}>{act === 'sell' ? 'SELLING ✓' : 'SELL 卖出'}</div>
+                )}
+                {pos && act !== 'sell' && (
+                  <div onClick={() => { toggleAction(rid, 'bear'); setSheet(null); }} style={{
+                    flex: 1, textAlign: 'center', padding: '11px 0', borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: 'pointer',
+                    background: act === 'bear' ? '#c95bff' : 'rgba(201,91,255,0.13)', color: act === 'bear' ? '#14161c' : '#c95bff', border: '1px solid #c95bff55',
+                  }}>{act === 'bear' ? 'BEARED ✓' : 'BEAR 做空'}</div>
+                )}
+              </div>
+              {pending.buy && pending.buy.rank !== rid && (
+                <div style={{ fontSize: 10, color: DIM, marginTop: 8 }}>Buying replaces your pending {RANKS[pending.buy.rank].glyph} buy (one buy per round).</div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* day summary */}
+      {summary && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(5,6,10,0.9)', zIndex: 40, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ width: 320, background: '#161a24', borderRadius: 16, padding: 22, textAlign: 'center', border: `1px solid ${GOLD}44`, animation: 'popIn 0.4s' }}>
+            <div style={{ fontSize: 26 }}>🔔</div>
+            <div style={{ fontWeight: 900, fontSize: 17, letterSpacing: 1, marginBottom: 4 }}>MARKET CLOSED 收盘</div>
+            <div style={{ fontSize: 12, color: DIM, marginBottom: 12 }}>Day {game.day}</div>
+            <div style={{ fontSize: 30, fontWeight: 900, color: summary.pnl >= 0 ? RED : GREEN }}>
+              {summary.pnl >= 0 ? '+' : ''}{$(summary.pnl, 2)}
+            </div>
+            <div style={{ fontSize: 10, color: DIM, margin: '2px 0 12px' }}>红涨绿跌 · red is up, green is down</div>
+            <div style={{ fontSize: 12, color: '#cfd6e4', textAlign: 'left', lineHeight: '20px', background: 'rgba(255,255,255,0.04)', borderRadius: 10, padding: '8px 12px' }}>
+              <div>Wagered 下注: <b>${$(summary.wagered, 2)}</b></div>
+              <div>Returned 回收: <b>${$(summary.returned, 2)}</b></div>
+              {summary.wagered > 0 && <div>Day RTP: <b>{(summary.returned / summary.wagered * 100).toFixed(1)}%</b></div>}
+              {summary.salvages.length > 0 && (
+                <div style={{ color: DIM }}>Delisted at close: {summary.salvages.map(s2 => RANKS[s2.rank].glyph).join(', ')} (25% refund)</div>
+              )}
+            </div>
+            <div onClick={startNextDay} style={{ marginTop: 16, background: `linear-gradient(135deg, ${GOLD}, #c89638)`, color: '#14161c', borderRadius: 10, padding: '12px 0', fontWeight: 900, fontSize: 14, cursor: 'pointer', letterSpacing: 1 }}>
+              NEXT TRADING DAY 下一交易日 →
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* help overlay */}
+      {help && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(5,6,10,0.93)', zIndex: 50, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div style={{ maxWidth: 340, background: '#161a24', borderRadius: 16, padding: 22, border: `1px solid ${GOLD}44` }}>
+            <div style={{ fontWeight: 900, fontSize: 18, textAlign: 'center', marginBottom: 14 }}>FARO STONKS <span style={{ color: RED }}>法罗股市</span></div>
+            <div style={{ fontSize: 12.5, lineHeight: '19px', color: '#cfd6e4' }}>
+              <p style={{ margin: '0 0 10px' }}><b style={{ color: GOLD }}>🎴 Bet on ranks as stocks.</b> Each round two cards flip: the <b style={{ color: RED }}>BOOM 涨</b> card pays holders their locked payout; the <b style={{ color: GREEN }}>BUST 跌</b> card bankrupts them. Same rank on both = doublet, half back.</p>
+              <p style={{ margin: '0 0 10px' }}><b style={{ color: GOLD }}>🂠 The deck is the volatility.</b> Fewer cards left = longshot = bigger payout. The market closes after 20 rounds — unresolved positions refund only 25%. Don't ride into the bell!</p>
+              <p style={{ margin: '0 0 10px' }}><b style={{ color: GOLD }}>👥 Read the room.</b> Everyone orders in secret, then orders reveal. Buys push entry payouts down; your sells execute <i>after</i> their buys — sell into demand. 🐻 Bear a held rank to flip boom/bust and profit from panic.</p>
+              <p style={{ margin: 0, fontSize: 11, color: DIM }}>红涨绿跌 — red is up, green is down.</p>
+            </div>
+            <div onClick={() => { setHelp(false); localStorage.setItem('fs_seenHelp', '1'); }} style={{ marginTop: 16, background: `linear-gradient(135deg, ${RED}, #c93b3b)`, borderRadius: 10, padding: '12px 0', fontWeight: 900, textAlign: 'center', cursor: 'pointer', color: '#fff' }}>
+              OPEN THE MARKET 开市
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// engine exposed for automated tests
+window.__engine = { resolveRound, closeDay, newDay, outcomeProbs, basePayout, buyPayout, sellValuePerStake, blend, CFG };
+
+// engine self-test (console only)
+(function selfTest() {
+  const b = blend({ stake: 10, payout: 2.0 }, 10, 1.6);
+  console.assert(Math.abs(b.payout - 1.8) < 1e-9, 'blend');
+  const p = outcomeProbs(2, 4, 2);
+  console.assert(Math.abs(p.W + p.D + p.L + p.X - 1) < 1e-9, 'probs sum');
+  console.assert(basePayout(4, 52, 20) > 1.8 && basePayout(4, 52, 20) < 2.2, 'base payout sane');
+})();
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
