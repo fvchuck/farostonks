@@ -145,11 +145,15 @@ function newDay(day, bankrolls) {
   const shoe = shuffle(Array.from({ length: 52 }, (_, i) => i % 13)).slice(0, CFG.DECK);
   const k = Array(13).fill(0);
   for (const r of shoe) k[r] += 1;
+  // which suits of each rank survived the burn — purely cosmetic, lets the
+  // faro reveal show real cards from the full deck without affecting odds.
+  const suitsLeft = k.map(cnt => shuffle([0, 1, 2, 3]).slice(0, cnt));
   return {
     day,
     round: 1,
     shoe,
     shoeIdx: 0,
+    suitsLeft,
     k,
     N: CFG.DECK,
     heat: Array(13).fill(0),
@@ -256,10 +260,13 @@ function resolveRound(g, allOrders) {
   const bears = ids.filter(p => s.players[p].bear != null).map(p => ({ pid: p, rank: s.players[p].bear }));
   if (bears.length) steps.push({ kind: 'bear', bears, snap: snap() });
 
-  // 5) faro reveal — bust card first, then boom card
+  // 5) faro reveal — bust card first, then boom card. Pop a concrete suit
+  //    for each so the reveal shows a real card drawn from the full deck.
   const bust = s.shoe[s.shoeIdx], boom = s.shoe[s.shoeIdx + 1];
   s.shoeIdx += 2;
-  steps.push({ kind: 'faro', bust, boom, snap: snap() });
+  const popSuit = rank => { const a = s.suitsLeft[rank]; return (a && a.length) ? a.pop() : Math.floor(Math.random() * 4); };
+  const bustSuit = popSuit(bust), boomSuit = popSuit(boom);
+  steps.push({ kind: 'faro', bust, boom, bustSuit, boomSuit, snap: snap() });
 
   // 6) resolutions
   const resolutions = [];
@@ -415,69 +422,64 @@ function Pips({ k }) {
   );
 }
 
-// ── real spade card art (Public Domain deck, downloaded to cards/) ──
-const CARD_IMG = {
-  0: 'cards/AS.png', 1: 'cards/KS.png', 2: 'cards/QS.png', 3: 'cards/JS.png',
-  4: 'cards/0S.png', 5: 'cards/9S.png', 6: 'cards/8S.png', 7: 'cards/7S.png',
-  8: 'cards/6S.png', 9: 'cards/5S.png', 10: 'cards/4S.png', 11: 'cards/3S.png', 12: 'cards/2S.png',
-};
+// ── card art (full 52-card Public Domain deck in cards/) ──
+const RANK_CODE = ['A', 'K', 'Q', 'J', '0', '9', '8', '7', '6', '5', '4', '3', '2']; // by rank id
+const SUIT_CODE = ['S', 'H', 'D', 'C'];
+const cardImg = (rankId, suit) => `cards/${RANK_CODE[rankId]}${SUIT_CODE[suit || 0]}.png`;
 const CARD_BACK = 'cards/back.png';
 
-function Tile({ r, g, you, quote, oiCnt, oiStk, onTap, flash, pendingMark }) {
+// A betting spot on the faro layout: the spot IS the spade card — real card
+// art, full-bleed (cropped to the spot), matte-treated so it reads as painted
+// on the board, unlike the glossy uncropped cards drawn from the shoe. The
+// corner index gets cropped away, so rank/price/position ride as overlay badges.
+function BettingSpot({ r, g, you, quote, oiCnt, onTap, flash, pendingMark }) {
   const k = g.k[r.id];
   const heat = g.heat[r.id];
-  const ds = demandState(heat);
   const pos = you.pos[r.id];
   const delisted = k <= 0;
-  const priceColor = heat >= 2 ? RED : heat <= -2 ? '#5bc8ff' : '#fff';
-  let ring = pos ? GOLD : 'rgba(0,0,0,0.25)', glow = 'none';
-  if (flash === 'boom') { ring = GOLD; glow = `0 0 22px 4px ${GOLD}`; }
-  else if (flash === 'bust') { ring = RED; glow = `0 0 18px 3px ${RED}aa`; }
-  else if (flash === 'doublet') { ring = '#c95bff'; glow = '0 0 18px 3px #c95bffaa'; }
+  const priceColor = heat >= 2 ? '#ff8a76' : heat <= -2 ? '#7db8ff' : '#fff';
+  let ring = pos ? GOLD : 'rgba(0,0,0,0.4)', glow = 'none';
+  if (flash === 'boom') { ring = GOLD; glow = `0 0 18px 3px ${GOLD}`; }
+  else if (flash === 'bust') { ring = RED; glow = `0 0 16px 3px ${RED}cc`; }
+  else if (flash === 'doublet') { ring = '#c95bff'; glow = '0 0 16px 3px #c95bffcc'; }
+  const badge = { color: '#fff', background: 'rgba(10,12,18,0.78)', borderRadius: 4, padding: '1.5px 4px', lineHeight: 1.2 };
   return (
     <div data-rank={r.id} onClick={() => !delisted && onTap(r.id)} style={{
-      position: 'relative', borderRadius: 11, minHeight: 150, display: 'flex', flexDirection: 'column',
-      overflow: 'hidden', cursor: delisted ? 'default' : 'pointer', opacity: delisted ? 0.55 : 1,
-      background: '#0e1016', border: `2px solid ${ring}`, boxShadow: glow,
+      position: 'relative', borderRadius: 6, minHeight: 60, cursor: delisted ? 'default' : 'pointer',
+      background: '#0e1016',
+      border: `2px solid ${ring}`, boxShadow: glow, opacity: delisted ? 0.45 : 1,
       animation: flash === 'bust' ? 'shake 0.5s' : flash === 'boom' ? 'winCard 1.3s ease-out 1' : 'none',
       transition: 'box-shadow 0.3s, border-color 0.3s',
     }}>
-      {/* the real card face */}
-      <div style={{ flex: 1, position: 'relative', background: '#fff' }}>
-        <img src={CARD_IMG[r.id]} alt={`${r.glyph} of spades`} draggable={false}
-          style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', filter: delisted ? 'grayscale(1) brightness(0.6)' : 'none' }} />
-        {delisted && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.4)', color: '#fff', fontWeight: 800, fontSize: 11, letterSpacing: 1 }}>DELISTED</div>}
+      <img src={cardImg(r.id, 0)} alt="" draggable={false} style={{
+        position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top', borderRadius: 4,
+        filter: delisted ? 'grayscale(1) brightness(0.5)' : 'saturate(0.85) brightness(0.97)',
+      }} />
+      <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', padding: '2px 3px' }}>
+        {/* top-anchored crop keeps the card's own corner index visible — no rank badge needed */}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'flex-start', lineHeight: 1 }}>
+          {!delisted && oiCnt > 0 && <span style={{ ...badge, fontSize: 7.5, fontWeight: 700, padding: '1.5px 3px' }}>👥{oiCnt}</span>}
+        </div>
+        {/* price / odds */}
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          {delisted
+            ? <span style={{ ...badge, fontSize: 9, fontWeight: 800, letterSpacing: 1 }}>OUT</span>
+            : <span style={{ ...badge, fontSize: 13.5, fontWeight: 900, color: priceColor, borderRadius: 5, padding: '1.5px 6px' }}>{quote.toFixed(2)}<span style={{ fontSize: 8.5 }}>x</span></span>}
+        </div>
+        {/* cards-left + your position */}
+        {!delisted && <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span style={{ display: 'flex', gap: 1.5, background: 'rgba(10,12,18,0.6)', borderRadius: 3, padding: '2px 3px' }} title="cards left in shoe">
+            {[0, 1, 2, 3].map(i => <span key={i} style={{ width: 4, height: 5, borderRadius: 1, background: i < k ? '#fff' : 'rgba(255,255,255,0.28)' }} />)}
+          </span>
+          {pos && <span style={{ ...badge, fontSize: 7.5, fontWeight: 800, color: GOLD, padding: '1px 3px' }}>${$(pos.stake)}</span>}
+        </div>}
       </div>
-      {/* data strip */}
-      <div style={{ background: 'rgba(12,14,20,0.93)', padding: '4px 7px' }}>
-        {delisted ? (
-          <div style={{ fontSize: 10, color: DIM, fontWeight: 800, textAlign: 'center', letterSpacing: 1 }}>DELISTED</div>
-        ) : (
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-              <span style={{ fontSize: 16, fontWeight: 900, color: priceColor }}>{quote.toFixed(2)}x</span>
-              <span style={{ fontSize: 8, fontWeight: 700, color: ds.color }}>{ds.name}</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 1 }}>
-              <span style={{ fontSize: 8, fontWeight: 600, color: oiCnt > 0 ? '#8fb0e0' : 'rgba(255,255,255,0.22)' }}>
-                {oiCnt > 0 ? `👥 ${oiCnt}·$${$(oiStk)}` : '👥 —'}
-              </span>
-              <span style={{ display: 'flex', gap: 1.5, alignItems: 'center' }} title="cards left in shoe">
-                {[0, 1, 2, 3].map(i => <span key={i} style={{ width: 4, height: 6, borderRadius: 1, background: i < k ? GOLD : 'rgba(255,255,255,0.14)' }} />)}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-      {/* your position */}
-      {pos && <div style={{ position: 'absolute', top: 4, right: 5, background: GOLD, color: '#14161c', borderRadius: 6, fontSize: 8.5, fontWeight: 800, padding: '1px 4px', boxShadow: '0 1px 3px rgba(0,0,0,0.35)', zIndex: 2 }}>${$(pos.stake)}@{pos.payout.toFixed(1)}x</div>}
-      {/* queued order */}
-      {pendingMark && <div style={{ position: 'absolute', top: -8, left: '50%', transform: 'translateX(-50%)', fontSize: 9.5, fontWeight: 700, background: '#252c3b', border: `1px solid ${GOLD}`, borderRadius: 8, padding: '1px 6px', color: GOLD, zIndex: 3, whiteSpace: 'nowrap' }}>{pendingMark}</div>}
+      {pendingMark && <div style={{ position: 'absolute', top: -8, left: '50%', transform: 'translateX(-50%)', fontSize: 8.5, fontWeight: 800, background: '#1a1f2b', border: `1px solid ${GOLD}`, borderRadius: 7, padding: '0 5px', color: GOLD, zIndex: 3, whiteSpace: 'nowrap' }}>{pendingMark}</div>}
     </div>
   );
 }
 
-function FaroCard({ rank, label, color, revealed }) {
+function FaroCard({ rank, suit, label, color, revealed }) {
   const r = rank != null ? RANKS[rank] : null;
   return (
     <div style={{ textAlign: 'center' }}>
@@ -490,7 +492,7 @@ function FaroCard({ rank, label, color, revealed }) {
         boxShadow: revealed ? `0 0 24px ${color}66` : 'none',
       }}>
         {revealed && r ? (
-          <img src={CARD_IMG[r.id]} alt={`${r.glyph} of spades`} draggable={false} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+          <img src={cardImg(r.id, suit)} alt={r.glyph} draggable={false} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
         ) : (
           <img src={CARD_BACK} alt="card" draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.85 }} />
         )}
@@ -732,7 +734,7 @@ function App() {
     const D = Object.fromEntries(Object.entries(D0).map(([k2, v]) => [k2, v * SPD]));
     for (const st of steps) {
       if (st.kind === 'faro') {
-        later(() => { setStepInfo(st); setFaroShow({ bust: st.bust, boom: st.boom, bustUp: false, boomUp: false }); }, t);
+        later(() => { setStepInfo(st); setFaroShow({ bust: st.bust, boom: st.boom, bustSuit: st.bustSuit, boomSuit: st.boomSuit, bustUp: false, boomUp: false }); }, t);
         later(() => { setFaroShow(f => f && { ...f, bustUp: true }); playSfx('cardFlip'); }, t + 600 * SPD);
         later(() => { setFaroShow(f => f && { ...f, boomUp: true }); playSfx('cardFlip'); }, t + 1500 * SPD);
         t += 2600 * SPD;
@@ -851,7 +853,7 @@ function App() {
 
   // ─── render ───
   return (
-    <div style={{ maxWidth: 430, margin: '0 auto', minHeight: '100vh', color: '#e8e2d5', display: 'flex', flexDirection: 'column', position: 'relative', paddingBottom: 96 }}>
+    <div style={{ maxWidth: 430, margin: '0 auto', minHeight: '100dvh', color: '#e8e2d5', display: 'flex', flexDirection: 'column', position: 'relative', paddingBottom: 96 }}>
 
       {/* top bar */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px 6px' }}>
@@ -884,36 +886,38 @@ function App() {
         {ticker[0]?.t}
       </div>
 
-      {/* market grid — ranks as real spade cards, 3 across */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7, padding: '0 12px' }}>
-        {RANKS.map(r => {
-          const buysHere = pending.buys.filter(b => b.rank === r.id);
-          let mark = null;
-          if (buysHere.length) mark = `BUY${buysHere.length > 1 ? ' ×' + buysHere.length : ''} $${buysHere.reduce((a, b) => a + b.stake, 0)}`;
-          else if (pending.sells.includes(r.id)) mark = 'SELL';
-          else if (pending.bear === r.id) mark = '🐻';
-          return <Tile key={r.id} r={r} g={g} you={g.players.you} quote={quoteFor(r.id)}
-            oiCnt={oi.cnt[r.id]} oiStk={oi.stk[r.id]}
-            onTap={setSheet} flash={flashMap[r.id]} pendingMark={mark} />;
-        })}
-        {/* the shoe — a face-down card */}
-        <div style={{ minHeight: 150, borderRadius: 11, overflow: 'hidden', border: '2px solid rgba(255,255,255,0.12)', position: 'relative', background: '#0e1016', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <img src={CARD_BACK} alt="shoe" draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.85 }} />
-          <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: 'rgba(8,10,16,0.55)' }}>
-            <div style={{ fontSize: 26, fontWeight: 900, color: '#fff', textShadow: '0 1px 4px #000' }}>{g.N}</div>
-            <div style={{ fontSize: 8, color: '#e8e2d5', letterSpacing: 1, textShadow: '0 1px 3px #000' }}>IN SHOE</div>
+      {/* rank board — full-bleed spade card spots on felt (matte, unlike the
+          glossy cards drawn). Portrait grid, sized to fit one screen. */}
+      <div style={{ margin: '0 10px 8px', flex: 2, minHeight: 0, display: 'flex', flexDirection: 'column', borderRadius: 12, padding: '8px', background: 'radial-gradient(ellipse at 50% 18%, #2c7d54, #0c3a26 80%)', border: '1px solid rgba(0,0,0,0.5)', boxShadow: 'inset 0 0 26px rgba(0,0,0,0.45)' }}>
+        <div style={{ flex: 1, display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gridAutoRows: 'minmax(60px, 1fr)', gap: 6 }}>
+          {RANKS.map(r => {
+            const buysHere = pending.buys.filter(b => b.rank === r.id);
+            let mark = null;
+            if (buysHere.length) mark = `BUY $${buysHere.reduce((a, b) => a + b.stake, 0)}${buysHere.length > 1 ? ' ×' + buysHere.length : ''}`;
+            else if (pending.sells.includes(r.id)) mark = 'SELL';
+            else if (pending.bear === r.id) mark = '🐻';
+            return <BettingSpot key={r.id} r={r} g={g} you={g.players.you} quote={quoteFor(r.id)}
+              oiCnt={oi.cnt[r.id]} onTap={setSheet} flash={flashMap[r.id]} pendingMark={mark} />;
+          })}
+          {/* the shoe — face-down card back */}
+          <div style={{ minHeight: 60, borderRadius: 6, overflow: 'hidden', border: '2px solid rgba(0,0,0,0.4)', position: 'relative', background: '#0e1016' }}>
+            <img src={CARD_BACK} alt="shoe" draggable={false} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.8 }} />
+            <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: 'rgba(8,10,16,0.5)' }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: '#fff', textShadow: '0 1px 3px #000' }}>{g.N}</div>
+              <div style={{ fontSize: 7, color: '#e8e2d5', letterSpacing: 1, textShadow: '0 1px 2px #000' }}>SHOE</div>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* room — the table of bot seats */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '10px 12px 2px' }}>
+      {/* room — the table of bot seats (one scrollable row to save height) */}
+      <div style={{ display: 'flex', gap: 4, padding: '6px 12px 2px', overflowX: 'auto', whiteSpace: 'nowrap' }}>
         {BOTS.map(b => {
           const bp = g.players[b.id];
           const holds = Object.keys(bp.pos).length;
           return (
-            <div key={b.id} style={{ display: 'flex', alignItems: 'center', gap: 3, background: '#12151e', borderRadius: 7, padding: '3px 6px', fontSize: 10, border: `1px solid ${holds > 0 ? 'rgba(232,181,77,0.35)' : 'rgba(255,255,255,0.06)'}` }}>
-              <span style={{ fontSize: 13 }}>{b.emoji}</span>
+            <div key={b.id} style={{ display: 'flex', alignItems: 'center', gap: 3, background: '#12151e', borderRadius: 7, padding: '2px 5px', fontSize: 9.5, flex: '0 0 auto', border: `1px solid ${holds > 0 ? 'rgba(232,181,77,0.35)' : 'rgba(255,255,255,0.06)'}` }}>
+              <span style={{ fontSize: 12 }}>{b.emoji}</span>
               <span style={{ color: DIM }}>${$(bp.bankroll)}</span>
               {holds > 0 && <span style={{ color: GOLD, fontSize: 8, fontWeight: 700 }}>•{holds}</span>}
             </div>
@@ -921,10 +925,6 @@ function App() {
         })}
       </div>
 
-      {/* event feed */}
-      <div style={{ margin: '6px 12px', flex: 1, minHeight: 60, maxHeight: 110, overflowY: 'auto', background: 'rgba(255,255,255,0.03)', borderRadius: 8, padding: '6px 9px', fontSize: 10.5, lineHeight: '15px' }}>
-        {ticker.slice(0, 12).map((e, i) => <div key={i} style={{ color: e.c, opacity: i === 0 ? 1 : 0.65 }}>{e.t}</div>)}
-      </div>
 
       {/* bottom action bar */}
       <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, maxWidth: 430, margin: '0 auto', background: 'linear-gradient(180deg, rgba(11,13,18,0), #0b0d12 28%)', padding: '14px 12px 12px', zIndex: 5 }}>
@@ -980,8 +980,8 @@ function App() {
       {faroShow && (
         <div style={{ position: 'fixed', left: 0, right: 0, bottom: 86, zIndex: 25, display: 'flex', justifyContent: 'center', pointerEvents: 'none' }}>
           <div style={{ display: 'flex', gap: 22, animation: 'popIn 0.35s', background: 'rgba(8,10,16,0.9)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 16, padding: '12px 20px', boxShadow: '0 8px 30px rgba(0,0,0,0.55)' }}>
-            <FaroCard rank={faroShow.bust} label="BUST" color={RED} revealed={faroShow.bustUp} />
-            <FaroCard rank={faroShow.boom} label="BOOM" color={GOLD} revealed={faroShow.boomUp} />
+            <FaroCard rank={faroShow.bust} suit={faroShow.bustSuit} label="BUST" color={RED} revealed={faroShow.bustUp} />
+            <FaroCard rank={faroShow.boom} suit={faroShow.boomSuit} label="BOOM" color={GOLD} revealed={faroShow.boomUp} />
           </div>
         </div>
       )}
@@ -1008,7 +1008,7 @@ function App() {
           <div onClick={() => setSheet(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 20, display: 'flex', alignItems: 'flex-end' }}>
             <div onClick={e => e.stopPropagation()} style={{ width: '100%', maxWidth: 430, margin: '0 auto', background: '#161a24', borderRadius: '18px 18px 0 0', padding: '16px 18px 22px', border: '1px solid rgba(255,255,255,0.09)', borderBottom: 'none' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-                <img src={CARD_IMG[rid]} alt={`${r.glyph} of spades`} draggable={false} style={{ width: 44, height: 62, objectFit: 'contain', background: '#fff', borderRadius: 6 }} />
+                <img src={cardImg(rid, 0)} alt={`${r.glyph} of spades`} draggable={false} style={{ width: 44, height: 62, objectFit: 'contain', background: '#fff', borderRadius: 6 }} />
                 <div>
                   <div style={{ fontWeight: 800, fontSize: 14, color: ds.color }}>{volState(k)} · {ds.name}</div>
                   <div style={{ fontSize: 10, color: DIM }}>{oi.cnt[rid]} other {oi.cnt[rid] === 1 ? 'seat holds' : 'seats hold'} · ${$(oi.stk[rid])}</div>
