@@ -29,9 +29,11 @@ function outcomeProbs(k, N, R) {
 }
 
 const CFG = {
-  ROUNDS: 20,           // rounds per trading day (40 of 52 cards dealt)
+  ROUNDS: 15,           // rounds per trading day (2 cards flip per round = 30 cards)
+  DECK: 40,             // 40 of 52 dealt (12 burned at open); 30 flip over 15 rounds, ~10 die at the bell
+  TABLE: 14,            // bot seats creating heat noise (matches game)
   TARGET_RTP: 0.965,    // house pricing target on buys
-  SALVAGE: 0.25,        // delisting refund on unresolved positions at close
+  SALVAGE: 0.25,        // refund on positions still open at close — the expiry risk behind longshot pricing
   SPREAD: 0.93,         // sell value = continuation EV x spread
   // demand → buy payout multiplier (heat = recent net buy pressure units)
   demandMult(heat) {
@@ -151,21 +153,23 @@ function simDays(stratName, days, seed) {
   const rng = mulberry32(seed);
   let wagered = 0, returned = 0;
   for (let d = 0; d < days; d++) {
-    // deck: 13 ranks x 4
-    const deck = shuffle(Array.from({ length: 52 }, (_, i) => i % 13), rng);
-    const k = Array(13).fill(4);
-    let N = 52;
+    // deal a 40-card shoe from 52 (burn the other 12 at open); each rank's
+    // starting count is its true presence in the dealt deck, not a flat 4.
+    const deck = shuffle(Array.from({ length: 52 }, (_, i) => i % 13), rng).slice(0, CFG.DECK);
+    const k = Array(13).fill(0);
+    for (const r of deck) k[r] += 1;
+    let N = CFG.DECK;
     const heat = Array(13).fill(0);
     const me = { pos: {} }; // rank -> {stake, payout}
-    // 3 ambient bots create heat noise (their money is not tracked)
+    // ambient bot seats create heat noise (their money is not tracked)
     for (let round = 0; round < CFG.ROUNDS; round++) {
       const R = CFG.ROUNDS - round;
       const st = { ranks: k.map((kk, id) => ({ id, k: kk })), heat, roundsLeft: R };
       const orders = STRATS[stratName](st, me, rng);
       // ambient bot pressure: random walk biased to momentum
       const botBuys = Array(13).fill(0);
-      for (let b = 0; b < 4; b++) {
-        if (rng() < 0.6) {
+      for (let b = 0; b < CFG.TABLE; b++) {
+        if (rng() < 0.32) {
           const live = st.ranks.filter(r => r.k > 0);
           if (live.length) {
             // momentum: strongly prefer already-warm ranks (the readable signal)
